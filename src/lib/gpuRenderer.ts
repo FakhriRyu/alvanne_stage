@@ -268,69 +268,392 @@ function base64ToArrayBuffer(base64: string): ArrayBuffer {
   return bytes.buffer;
 }
 
+export interface DecodedPcm {
+  sampleRate: number;
+  channels: Float32Array[];
+  durationSec: number;
+  repairedGlitches: number;
+  rawPeak: number;
+  rawRms: number;
+}
+
 /**
- * Mixes Voiceover + optional scene BGM/SFX (renderAudioMixWav) into a single
- * 48 kHz stereo AudioBuffer using OfflineAudioContext.
+ * Direct RIFF/WAVE PCM parser (16-bit, 24-bit, 32-bit PCM & 32-bit float).
+ * Avoids Safari iOS decodeAudioData quirks on generated WAVs and lets us
+ * detect & repair unclamped Int16 wrap-around crackles cleanly.
+ */
+function tryParsePcmWav(buffer: ArrayBuffer): DecodedPcm | null {
+  if (buffer.byteLength < 44) return null;
+  const view = new DataView(buffer);
+  const readTag = (off: number) =>
+    String.fromCharCode(
+      view.getUint8(off),
+      view.getUint8(off + 1),
+      view.getUint8(off + 2),
+      view.getUint8(off + 3)
+    );
+
+  if (readTag(0) !== 'RIFF' || readTag(8) !== 'WAVE') return null;
+
+  let audioFormat = 0;
+  let numChannels = 0;
+  let sampleRate = 0;
+  let bitsPerSample = 0;
+  let dataOffset = -1;
+  let dataSize = 0;
+
+  let offset = 12;
+  while (offset + 8 <= buffer.byteLength) {
+    const id = readTag(offset);
+    const size = view.getUint32(offset + 4, true);
+    const chunkStart = offset + 8;
+    if (id === 'fmt ' && size >= 16 && chunkStart + 16 <= buffer.byteLength) {
+      audioFormat = view.getUint16(chunkStart, true);
+      numChannels = view.getUint16(chunkStart + 2, true);
+      sampleRate = view.getUint32(chunkStart + 4, true);
+      bitsPerSample = view.getUint16(chunkStart + 14, true);
+    } else if (id === 'data') {
+      dataOffset = chunkStart;
+      dataSize = Math.min(size, buffer.byteLength - chunkStart);
+      break;
+    }
+    offset = chunkStart + size + (size % 2);
+  }
+
+  if (
+    dataOffset < 0 ||
+    numChannels < 1 ||
+    numChannels > 2 ||
+    sampleRate < 8000 ||
+    (audioFormat !== 1 && audioFormat !== 3)
+  ) {
+    return null;
+  }
+
+  const bytesPerSample = bitsPerSample / 8;
+  if (
+    (audioFormat === 1 && bitsPerSample !== 16 && bitsPerSample !== 24) ||
+    (audioFormat === 3 && bitsPerSample !== 32)
+  ) {
+    return null;
+  }
+
+  const frameBytes = numChannels * bytesPerSample;
+  const numFrames = Math.floor(dataSize / frameBytes);
+  if (numFrames <= 0) return null;
+
+  const channels = Array.from(
+    { length: numChannels },
+    () => new Float32Array(numFrames)
+  );
+
+  let pos = dataOffset;
+  for (let i = 0; i < numFrames; i++) {
+    for (let c = 0; c < numChannels; c++) {
+      let val = 0;
+      if (audioFormat === 1 && bitsPerSample === 16) {
+        val = view.getInt16(pos, true) / 32768;
+      } else if (audioFormat === 1 && bitsPerSample === 24) {
+        const b0 = view.getUint8(pos);
+        const b1 = view.getUint8(pos + 1);
+        const b2 = view.getUint8(pos + 2);
+        let s24 = b0 | (b1 << 8) | (b2 << 16);
+        if (s24 & 0x800000) s24 |= ~0xffffff;
+        val = s24 / 8388608;
+      } else if (audioFormat === 3 && bitsPerSample === 32) {
+        val = view.getFloat32(pos, true);
+      }
+      channels[c][i] = Number.isFinite(val) ? val : 0;
+      pos += bytesPerSample;
+    }
+  }
+
+  const stats = sanitizeAndRepairChannels(channels);
+  return {
+    sampleRate,
+    channels,
+    durationSec: numFrames / sampleRate,
+    ...stats,
+  };
+}
+
+/**
+ * Sanitizes NaN/Inf, removes DC offset, and repairs single-sample Int16
+ * wrap-around sign flips (+0.98 -> -0.95) that cause harsh digital crackles.
+ */
+function sanitizeAndRepairChannels(channels: Float32Array[]): {
+  repairedGlitches: number;
+  rawPeak: number;
+  rawRms: number;
+} {
+  let repairedGlitches = 0;
+  let rawPeak = 0;
+  let sumSq = 0;
+  let totalCount = 0;
+
+  for (const ch of channels) {
+    let mean = 0;
+    for (let i = 0; i < ch.length; i++) {
+      let v = ch[i];
+      if (!Number.isFinite(v)) {
+        v = 0;
+        repairedGlitches++;
+      }
+      ch[i] = v;
+      mean += v;
+    }
+    mean /= Math.max(1, ch.length);
+    const removeDc = Math.abs(mean) > 0.002;
+
+    for (let i = 0; i < ch.length; i++) {
+      if (removeDc) ch[i] -= mean;
+
+      // Detect Int16 wrap-around sign flip (e.g., +0.92 -> -0.94 in 1 sample)
+      if (i > 0) {
+        const prev = ch[i - 1];
+        const curr = ch[i];
+        if (
+          Math.abs(curr - prev) > 1.55 &&
+          Math.abs(prev) > 0.72 &&
+          Math.abs(curr) > 0.72 &&
+          prev * curr < 0
+        ) {
+          ch[i] = prev > 0 ? 0.96 : -0.96;
+          repairedGlitches++;
+        }
+      }
+
+      const abs = Math.abs(ch[i]);
+      if (abs > rawPeak) rawPeak = abs;
+      sumSq += ch[i] * ch[i];
+      totalCount++;
+    }
+  }
+
+  return {
+    repairedGlitches,
+    rawPeak,
+    rawRms: Math.sqrt(sumSq / Math.max(1, totalCount)),
+  };
+}
+
+async function decodeToPcm(buffer: ArrayBuffer): Promise<DecodedPcm> {
+  const wav = tryParsePcmWav(buffer);
+  if (wav) return wav;
+
+  const decoded = await decodeAudioArrayBuffer(buffer);
+  const channels: Float32Array[] = [];
+  const count = Math.min(2, decoded.numberOfChannels);
+  for (let c = 0; c < count; c++) {
+    channels.push(new Float32Array(decoded.getChannelData(c)));
+  }
+  const stats = sanitizeAndRepairChannels(channels);
+  return {
+    sampleRate: decoded.sampleRate,
+    channels,
+    durationSec: decoded.duration,
+    ...stats,
+  };
+}
+
+/**
+ * Resamples mono/stereo Float32 PCM cleanly to targetRate (48 kHz) stereo.
+ */
+function resampleToStereo(
+  pcm: DecodedPcm,
+  targetRate: number,
+  targetFrames: number
+): [Float32Array, Float32Array] {
+  const srcL = pcm.channels[0];
+  const srcR = pcm.channels.length > 1 ? pcm.channels[1] : pcm.channels[0];
+  const outL = new Float32Array(targetFrames);
+  const outR = new Float32Array(targetFrames);
+  const srcLen = srcL.length;
+  if (srcLen === 0) return [outL, outR];
+
+  if (pcm.sampleRate === targetRate) {
+    const copyLen = Math.min(srcLen, targetFrames);
+    outL.set(srcL.subarray(0, copyLen), 0);
+    outR.set(srcR.subarray(0, copyLen), 0);
+    return [outL, outR];
+  }
+
+  const ratio = pcm.sampleRate / targetRate;
+  const maxCopy = Math.min(targetFrames, Math.floor(srcLen / ratio));
+  for (let i = 0; i < maxCopy; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const nextIdx = Math.min(srcLen - 1, idx + 1);
+    outL[i] = srcL[idx] + (srcL[nextIdx] - srcL[idx]) * frac;
+    outR[i] = srcR[idx] + (srcR[nextIdx] - srcR[idx]) * frac;
+  }
+  return [outL, outR];
+}
+
+/**
+ * Smooth soft-knee brickwall limiter (-1.2 dBTP = 0.87 ceiling) so mixed audio
+ * NEVER clips or overloads AAC encoders on Safari iOS or Chrome.
+ */
+function applySoftLimiter(sample: number, knee = 0.72, ceiling = 0.87): number {
+  const abs = Math.abs(sample);
+  if (abs <= knee) return sample;
+  const headroom = ceiling - knee;
+  const excess = (abs - knee) / headroom;
+  const limited = knee + headroom * Math.tanh(excess);
+  return sample >= 0 ? limited : -limited;
+}
+
+/**
+ * Tames harsh percussion/noise spikes on BGM/SFX using a gentle 1-pole envelope
+ * compressor + soft ceiling, preventing clipping before mixing with Voiceover.
+ */
+function tameBgmTransients(left: Float32Array, right: Float32Array, sampleRate: number): void {
+  const attackCoeff = Math.exp(-1 / (0.002 * sampleRate));
+  const releaseCoeff = Math.exp(-1 / (0.08 * sampleRate));
+  const threshold = 0.45;
+  let env = 0;
+
+  for (let i = 0; i < left.length; i++) {
+    const peak = Math.max(Math.abs(left[i]), Math.abs(right[i]));
+    env = peak > env
+      ? attackCoeff * env + (1 - attackCoeff) * peak
+      : releaseCoeff * env + (1 - releaseCoeff) * peak;
+
+    if (env > threshold) {
+      // Smooth 4:1 compression above threshold
+      const target = threshold + (env - threshold) * 0.25;
+      const gain = target / env;
+      left[i] *= gain;
+      right[i] *= gain;
+    }
+  }
+}
+
+export interface BgmPreviewReport {
+  audioUrl: string;
+  durationSec: number;
+  sampleRate: number;
+  rawPeakDb: number;
+  rawRmsDb: number;
+  repairedGlitches: number;
+}
+
+/**
+ * Extracts & inspects renderAudioMixWav() directly so users can preview BGM/SFX
+ * and check for clipping/glitches before starting a full video render.
+ */
+export async function inspectSceneBgmAudio(
+  iframe: HTMLIFrameElement
+): Promise<BgmPreviewReport> {
+  const inspection = inspectSceneIframe(iframe);
+  if (!inspection.controller?.renderAudioMixWav) {
+    throw new Error('Scene ini tidak memiliki renderAudioMixWav().');
+  }
+  const b64 = await inspection.controller.renderAudioMixWav();
+  const raw = base64ToArrayBuffer(b64);
+  const pcm = await decodeToPcm(raw);
+  const blob = new Blob([raw], { type: 'audio/wav' });
+  return {
+    audioUrl: URL.createObjectURL(blob),
+    durationSec: pcm.durationSec,
+    sampleRate: pcm.sampleRate,
+    rawPeakDb: pcm.rawPeak > 0 ? 20 * Math.log10(pcm.rawPeak) : -96,
+    rawRmsDb: pcm.rawRms > 0 ? 20 * Math.log10(pcm.rawRms) : -96,
+    repairedGlitches: pcm.repairedGlitches,
+  };
+}
+
+/**
+ * Mixes Voiceover + optional scene BGM/SFX (renderAudioMixWav) into a clean
+ * 48 kHz stereo AudioBuffer using pure-JS DSP mastering + -1.2 dBTP soft limiter
+ * (completely immune to Safari iOS OfflineAudioContext clipping/resampling bugs).
  */
 async function buildMixedAudioBuffer(params: {
   durationSec: number;
   voWavBuffer: ArrayBuffer | null;
   bgmBase64Wav: string | null;
+  bgmVolume: number;
 }): Promise<AudioBuffer | null> {
-  const { durationSec, voWavBuffer, bgmBase64Wav } = params;
+  const { durationSec, voWavBuffer, bgmBase64Wav, bgmVolume } = params;
   if (!voWavBuffer && !bgmBase64Wav) return null;
 
   const sampleRate = 48000;
   const totalSamples = Math.max(1, Math.ceil(durationSec * sampleRate));
 
-  const decodedSources: Array<{ buffer: AudioBuffer; gain: number }> = [];
+  let voStereo: [Float32Array, Float32Array] | null = null;
+  let bgmStereo: [Float32Array, Float32Array] | null = null;
 
   if (voWavBuffer) {
     try {
-      const voBuf = await decodeAudioArrayBuffer(voWavBuffer);
-      decodedSources.push({ buffer: voBuf, gain: 1.0 });
+      const voPcm = await decodeToPcm(voWavBuffer);
+      voStereo = resampleToStereo(voPcm, sampleRate, totalSamples);
     } catch (err) {
       console.warn('[Renderer] Failed to decode VO audio:', err);
     }
   }
 
-  if (bgmBase64Wav) {
+  if (bgmBase64Wav && bgmVolume > 0.001) {
     try {
       const bgmRaw = base64ToArrayBuffer(bgmBase64Wav);
-      const bgmBuf = await decodeAudioArrayBuffer(bgmRaw);
-      // Slight headroom if VO is also mixed
-      decodedSources.push({
-        buffer: bgmBuf,
-        gain: decodedSources.length > 0 ? 0.55 : 0.9,
-      });
+      const bgmPcm = await decodeToPcm(bgmRaw);
+      bgmStereo = resampleToStereo(bgmPcm, sampleRate, totalSamples);
+      // Tame spiky percussion/noise transients before mixing
+      tameBgmTransients(bgmStereo[0], bgmStereo[1], sampleRate);
     } catch (err) {
       console.warn('[Renderer] Failed to decode scene renderAudioMixWav:', err);
     }
   }
 
-  if (decodedSources.length === 0) return null;
+  if (!voStereo && !bgmStereo) return null;
 
-  const OfflineCtx =
-    window.OfflineAudioContext ||
-    (
-      window as unknown as {
-        webkitOfflineAudioContext: typeof OfflineAudioContext;
-      }
-    ).webkitOfflineAudioContext;
+  const outL = new Float32Array(totalSamples);
+  const outR = new Float32Array(totalSamples);
 
-  const offline = new OfflineCtx(2, totalSamples, sampleRate);
+  const voGain = 1.0;
+  // When VO is present, scale BGM cleanly with user's slider (default 0.35)
+  const effectiveBgmGain = voStereo ? bgmVolume : Math.min(0.9, bgmVolume * 2.2);
 
-  for (const src of decodedSources) {
-    const node = offline.createBufferSource();
-    node.buffer = src.buffer;
-    const gain = offline.createGain();
-    gain.gain.value = src.gain;
-    node.connect(gain);
-    gain.connect(offline.destination);
-    node.start(0);
+  for (let i = 0; i < totalSamples; i++) {
+    let l = 0;
+    let r = 0;
+    if (voStereo) {
+      l += voStereo[0][i] * voGain;
+      r += voStereo[1][i] * voGain;
+    }
+    if (bgmStereo) {
+      l += bgmStereo[0][i] * effectiveBgmGain;
+      r += bgmStereo[1][i] * effectiveBgmGain;
+    }
+    // Brickwall soft limiter at -1.2 dBTP (0.87) — zero AAC clipping!
+    outL[i] = applySoftLimiter(l, 0.72, 0.87);
+    outR[i] = applySoftLimiter(r, 0.72, 0.87);
   }
 
-  return await offline.startRendering();
+  let audioBuffer: AudioBuffer;
+  try {
+    audioBuffer = new AudioBuffer({
+      numberOfChannels: 2,
+      length: totalSamples,
+      sampleRate,
+    });
+  } catch {
+    const OfflineCtx =
+      window.OfflineAudioContext ||
+      (
+        window as unknown as {
+          webkitOfflineAudioContext: typeof OfflineAudioContext;
+        }
+      ).webkitOfflineAudioContext;
+    audioBuffer = new OfflineCtx(2, 1, sampleRate).createBuffer(
+      2,
+      totalSamples,
+      sampleRate
+    );
+  }
+  audioBuffer.copyToChannel(outL, 0);
+  audioBuffer.copyToChannel(outR, 1);
+  return audioBuffer;
 }
 
 async function pickSupportedH264Config(
@@ -376,6 +699,7 @@ export interface RenderJobOptions {
   durationSec: number;
   voWavBuffer: ArrayBuffer | null;
   includeSceneAudioMix: boolean;
+  bgmVolume?: number;
   signal: AbortSignal;
   onProgress: (p: RenderProgress) => void;
 }
@@ -421,6 +745,7 @@ export async function renderSceneToMp4(
     durationSec,
     voWavBuffer,
     includeSceneAudioMix,
+    bgmVolume = 0.35,
     signal,
     onProgress,
   } = options;
@@ -518,11 +843,12 @@ export async function renderSceneToMp4(
 
     if (signal.aborted) throw new DOMException('Render dibatalkan.', 'AbortError');
 
-    emitProgress('audio', 0, 'Menggabungkan track audio 48 kHz stereo...');
+    emitProgress('audio', 0, 'Mastering & soft-limiter audio 48 kHz stereo...');
     const mixedAudio = await buildMixedAudioBuffer({
       durationSec,
       voWavBuffer: resolvedVoBuffer,
       bgmBase64Wav: bgmBase64,
+      bgmVolume: includeSceneAudioMix ? bgmVolume : 0,
     });
 
     // Single reusable composite canvas (critical for Safari iOS memory safety)

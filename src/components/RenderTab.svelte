@@ -12,7 +12,9 @@
   import {
     checkWebCodecsSupport,
     getTargetDimensions,
+    inspectSceneBgmAudio,
     renderSceneToMp4,
+    type BgmPreviewReport,
     type StageInspection,
   } from '../lib/gpuRenderer';
 
@@ -44,12 +46,36 @@
   let fps = $state<RenderFps>(30);
   let includeVo = $state(true);
   let includeSceneAudioMix = $state(true);
+  let bgmVolume = $state(0.35);
+  let bgmPreview = $state<BgmPreviewReport | null>(null);
+  let checkingBgm = $state(false);
 
   let isRendering = $state(false);
   let progress = $state<RenderProgress | null>(null);
   let renderError = $state<string | null>(null);
   let abortCtrl = $state<AbortController | null>(null);
   let copiedCaption = $state(false);
+
+  $effect(() => {
+    loadedScene?.sessionId;
+    if (bgmPreview?.audioUrl) {
+      URL.revokeObjectURL(bgmPreview.audioUrl);
+    }
+    bgmPreview = null;
+  });
+
+  async function handleCheckBgm() {
+    if (!iframeEl) return;
+    checkingBgm = true;
+    try {
+      if (bgmPreview?.audioUrl) URL.revokeObjectURL(bgmPreview.audioUrl);
+      bgmPreview = await inspectSceneBgmAudio(iframeEl);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Gagal cek audio BGM/SFX.');
+    } finally {
+      checkingBgm = false;
+    }
+  }
 
   const support = checkWebCodecsSupport();
   const dims = $derived(getTargetDimensions(effectiveAspect, quality));
@@ -111,6 +137,7 @@
         durationSec,
         voWavBuffer: activeVoBuffer,
         includeSceneAudioMix,
+        bgmVolume,
         signal: ac.signal,
         onProgress: (p) => {
           progress = p;
@@ -332,26 +359,72 @@
           </div>
         </div>
 
-        <!-- Audio Mix Checkboxes -->
-        <div class="mt-4 flex flex-wrap items-center gap-4 border-t border-[var(--border-hairline)] pt-3.5 text-[13px]">
-          <label class="inline-flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              bind:checked={includeVo}
-              class="accent-[var(--accent)]"
-            />
-            <span>Sertakan Voiceover (VO)</span>
-          </label>
-
-          {#if stageInspection?.hasAudioMix}
+        <!-- Audio Mix Checkboxes & BGM Volume Control -->
+        <div class="mt-4 space-y-3 border-t border-[var(--border-hairline)] pt-3.5 text-[13px]">
+          <div class="flex flex-wrap items-center gap-4">
             <label class="inline-flex items-center gap-2 cursor-pointer">
               <input
                 type="checkbox"
-                bind:checked={includeSceneAudioMix}
+                bind:checked={includeVo}
                 class="accent-[var(--accent)]"
               />
-              <span>Sertakan BGM/SFX otomatis (<code class="font-mono-notion text-[12px]">renderAudioMixWav</code>)</span>
+              <span>Sertakan Voiceover (VO)</span>
             </label>
+
+            {#if stageInspection?.hasAudioMix}
+              <label class="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  bind:checked={includeSceneAudioMix}
+                  class="accent-[var(--accent)]"
+                />
+                <span>Sertakan BGM/SFX otomatis (<code class="font-mono-notion text-[12px]">renderAudioMixWav</code>)</span>
+              </label>
+            {/if}
+          </div>
+
+          {#if stageInspection?.hasAudioMix && includeSceneAudioMix}
+            <div class="flex flex-wrap items-center justify-between gap-3 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-callout)] px-3 py-2.5">
+              <label class="flex flex-1 min-w-[200px] items-center gap-3 text-[12.5px]">
+                <span class="text-[var(--text-secondary)] whitespace-nowrap">
+                  Volume BGM/SFX: <strong class="font-mono-notion text-[var(--text-primary)]">{Math.round(bgmVolume * 100)}%</strong>
+                </span>
+                <input
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.05"
+                  bind:value={bgmVolume}
+                  class="notion-range flex-1"
+                />
+              </label>
+
+              <button
+                type="button"
+                class="notion-btn text-[12px] py-1 min-h-[28px]"
+                disabled={checkingBgm}
+                onclick={handleCheckBgm}
+              >
+                <Icon name="audio" size={13} />
+                <span>{checkingBgm ? 'Mengecek...' : 'Tes BGM/SFX'}</span>
+              </button>
+            </div>
+
+            {#if bgmPreview}
+              <div class="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 space-y-2">
+                <div class="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                  <span class="font-medium text-[var(--text-primary)]">Preview Track BGM/SFX (renderAudioMixWav)</span>
+                  <div class="flex flex-wrap items-center gap-1.5 font-mono-notion">
+                    <span class="notion-pill pill-gray">Peak {bgmPreview.rawPeakDb.toFixed(1)} dB</span>
+                    <span class="notion-pill pill-green">Auto-Limiter -1.2 dBTP</span>
+                    {#if bgmPreview.repairedGlitches > 0}
+                      <span class="notion-pill pill-amber">{bgmPreview.repairedGlitches} glitch diperbaiki</span>
+                    {/if}
+                  </div>
+                </div>
+                <audio controls src={bgmPreview.audioUrl} class="h-9 w-full"></audio>
+              </div>
+            {/if}
           {/if}
         </div>
 

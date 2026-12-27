@@ -146,6 +146,41 @@ function injectErrorBridge(htmlText: string, sessionId: string): string {
     } catch(e) {}
     return origErr.apply(console, arguments);
   };
+
+  // Safari/WebKit OfflineAudioContext anti-crackle guard:
+  // Prevent NaN/Infinity blasts when exponentialRampToValueAtTime receives <= 0
+  // or non-finite values during offline BGM/SFX synthesis.
+  try {
+    if (window.AudioParam && window.AudioParam.prototype) {
+      var origExp = window.AudioParam.prototype.exponentialRampToValueAtTime;
+      if (typeof origExp === 'function') {
+        window.AudioParam.prototype.exponentialRampToValueAtTime = function(val, endTime) {
+          var safeVal = Number.isFinite(val) ? val : 0.0001;
+          if (safeVal === 0) safeVal = 0.0001;
+          if (safeVal < 0 && safeVal > -0.0001) safeVal = -0.0001;
+          var safeTime = Number.isFinite(endTime) ? Math.max(0, endTime) : 0;
+          return origExp.call(this, safeVal, safeTime);
+        };
+      }
+      var origSet = window.AudioParam.prototype.setValueAtTime;
+      if (typeof origSet === 'function') {
+        window.AudioParam.prototype.setValueAtTime = function(val, startTime) {
+          var safeVal = Number.isFinite(val) ? val : 0;
+          var safeTime = Number.isFinite(startTime) ? Math.max(0, startTime) : 0;
+          return origSet.call(this, safeVal, safeTime);
+        };
+      }
+      var origTarget = window.AudioParam.prototype.setTargetAtTime;
+      if (typeof origTarget === 'function') {
+        window.AudioParam.prototype.setTargetAtTime = function(val, startTime, tc) {
+          var safeVal = Number.isFinite(val) ? val : 0;
+          var safeTime = Number.isFinite(startTime) ? Math.max(0, startTime) : 0;
+          var safeTc = Number.isFinite(tc) && tc > 0.0005 ? tc : 0.001;
+          return origTarget.call(this, safeVal, safeTime, safeTc);
+        };
+      }
+    }
+  } catch(e) {}
 })();
 </script>`;
 
