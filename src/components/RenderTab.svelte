@@ -241,7 +241,7 @@
         </div>
         <div class="flex flex-wrap items-center gap-1.5">
           {#if support.videoEncoder}
-            <span class="notion-pill pill-green">WebCodecs GPU (H.264 + mp4-muxer)</span>
+            <span class="notion-pill pill-green">WebCodecs GPU (H.264 + AAC{support.audioEncoder ? '' : ' Safari WASM'})</span>
           {:else}
             <span class="notion-pill pill-amber">Fallback MediaRecorder</span>
           {/if}
@@ -469,6 +469,9 @@
           <div class="flex flex-wrap items-center gap-1.5 font-mono-notion text-[12px]">
             <span class="notion-pill pill-gray">{renderOutput.width}×{renderOutput.height}</span>
             <span class="notion-pill pill-gray">{formatBytes(renderOutput.sizeBytes)}</span>
+            <span class="notion-pill {renderOutput.hasAudio ? 'pill-green' : 'pill-amber'}">
+              {renderOutput.hasAudio ? 'Audio AAC 48kHz' : 'Tanpa Audio'}
+            </span>
             <span class="notion-pill pill-green">Selesai {renderOutput.renderElapsedSec.toFixed(1)}s</span>
           </div>
         </div>

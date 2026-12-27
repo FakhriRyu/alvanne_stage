@@ -380,8 +380,34 @@ export interface RenderJobOptions {
   onProgress: (p: RenderProgress) => void;
 }
 
+let aacFallbackRegistered = false;
+
 /**
- * Deterministic GPU MP4 Renderer using WebCodecs + mp4-muxer (with automatic MediaRecorder fallback).
+ * Extracts fallback audio buffer from any <audio> element present inside the scene iframe
+ * (catches scenes whose preview plays audio via <audio src="..."> even if filename wasn't vo.wav).
+ */
+async function extractAudioFromIframeDom(doc: Document): Promise<ArrayBuffer | null> {
+  const audioEls = Array.from(doc.querySelectorAll('audio'));
+  for (const el of audioEls) {
+    const src = el.currentSrc || el.getAttribute('src') || el.querySelector('source')?.getAttribute('src');
+    if (!src) continue;
+    try {
+      const resolved = new URL(src, doc.baseURI).href;
+      const res = await fetch(resolved);
+      if (res.ok) {
+        const buf = await res.arrayBuffer();
+        if (buf.byteLength > 100) return buf;
+      }
+    } catch {
+      // try next audio element
+    }
+  }
+  return null;
+}
+
+/**
+ * Deterministic GPU MP4 Renderer using Mediabunny (WebCodecs H.264 + Native/WASM AAC-LC)
+ * so Safari iOS 16.4–18.x (which lacks WebCodecs AudioEncoder) STILL produces MP4 with full AAC audio!
  */
 export async function renderSceneToMp4(
   options: RenderJobOptions
@@ -464,7 +490,22 @@ export async function renderSceneToMp4(
     ctrl.pause?.();
     ctrl.hideHud?.();
 
-    // Prepare mixed audio (VO + BGM/SFX from renderAudioMixWav)
+    // Also pause any <audio> tags playing inside the scene during offline capture
+    doc.querySelectorAll('audio').forEach((a) => {
+      try {
+        a.pause();
+      } catch {
+        // ignore
+      }
+    });
+
+    // Prepare VO buffer (fallback to <audio> inside iframe DOM if no VO passed)
+    let resolvedVoBuffer = voWavBuffer;
+    if (!resolvedVoBuffer) {
+      resolvedVoBuffer = await extractAudioFromIframeDom(doc);
+    }
+
+    // Prepare optional scene BGM/SFX from renderAudioMixWav()
     let bgmBase64: string | null = null;
     if (includeSceneAudioMix && ctrl.renderAudioMixWav) {
       emitProgress('audio', 0, 'Merender audio BGM/SFX dari scene...');
@@ -480,7 +521,7 @@ export async function renderSceneToMp4(
     emitProgress('audio', 0, 'Menggabungkan track audio 48 kHz stereo...');
     const mixedAudio = await buildMixedAudioBuffer({
       durationSec,
-      voWavBuffer,
+      voWavBuffer: resolvedVoBuffer,
       bgmBase64Wav: bgmBase64,
     });
 
@@ -497,108 +538,98 @@ export async function renderSceneToMp4(
     }
 
     if (useWebCodecs && h264Config) {
-      const { Muxer, ArrayBufferTarget } = await import('mp4-muxer');
+      const {
+        Output,
+        Mp4OutputFormat,
+        BufferTarget,
+        CanvasSource,
+        AudioBufferSource,
+        canEncodeAudio,
+      } = await import('mediabunny');
 
-      // Check AAC AudioEncoder support
-      let canEncodeAac = false;
-      if (mixedAudio && support.audioEncoder) {
-        try {
-          const aacSupport = await AudioEncoder.isConfigSupported({
-            codec: 'mp4a.40.2',
-            sampleRate: 48000,
-            numberOfChannels: 2,
-            bitrate: 160_000,
-          });
-          canEncodeAac = Boolean(aacSupport.supported);
-        } catch {
-          canEncodeAac = false;
-        }
-      }
-
-      const target = new ArrayBufferTarget();
-      const muxer = new Muxer({
-        target,
-        video: {
-          codec: 'avc',
-          width,
-          height,
-          frameRate: fps,
-        },
-        audio: canEncodeAac
-          ? {
-              codec: 'aac',
-              sampleRate: 48000,
-              numberOfChannels: 2,
-            }
-          : undefined,
-        fastStart: 'in-memory',
-        firstTimestampBehavior: 'offset',
-      });
-
-      let encoderError: Error | null = null;
-
-      const videoEncoder = new VideoEncoder({
-        output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
-        error: (err) => {
-          encoderError = err instanceof Error ? err : new Error(String(err));
-        },
-      });
-      videoEncoder.configure(h264Config);
-
-      let audioEncoder: AudioEncoder | null = null;
-      if (canEncodeAac && mixedAudio) {
-        audioEncoder = new AudioEncoder({
-          output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
-          error: (err) => {
-            console.warn('[Renderer] AudioEncoder error:', err);
-          },
-        });
-        audioEncoder.configure({
-          codec: 'mp4a.40.2',
+      // Check native WebCodecs AAC support; on Safari iOS 16.4–18.x where AudioEncoder
+      // is unavailable, dynamically register lightweight WASM AAC-LC encoder!
+      let hasAudioTrack = false;
+      let usingWasmAac = false;
+      if (mixedAudio) {
+        const nativeAacOk = await canEncodeAudio('aac', {
           sampleRate: 48000,
           numberOfChannels: 2,
           bitrate: 160_000,
-        });
+        }).catch(() => false);
 
-        // Encode 48 kHz stereo planar PCM in 1024-sample AAC frames
-        const ch0 = mixedAudio.getChannelData(0);
-        const ch1 =
-          mixedAudio.numberOfChannels > 1
-            ? mixedAudio.getChannelData(1)
-            : ch0;
-        const frameChunkSize = 4096;
-        for (let offset = 0; offset < mixedAudio.length; offset += frameChunkSize) {
-          if (signal.aborted) {
-            throw new DOMException('Render dibatalkan.', 'AbortError');
+        if (nativeAacOk) {
+          hasAudioTrack = true;
+        } else {
+          emitProgress(
+            'audio',
+            0,
+            'Menyiapkan encoder AAC Safari iOS (WASM)...'
+          );
+          if (!aacFallbackRegistered) {
+            const { registerAacEncoder } = await import(
+              '@mediabunny/aac-encoder'
+            );
+            registerAacEncoder();
+            aacFallbackRegistered = true;
           }
-          const len = Math.min(frameChunkSize, mixedAudio.length - offset);
-          const planar = new Float32Array(len * 2);
-          planar.set(ch0.subarray(offset, offset + len), 0);
-          planar.set(ch1.subarray(offset, offset + len), len);
-
-          const audioData = new AudioData({
-            format: 'f32-planar',
+          const wasmAacOk = await canEncodeAudio('aac', {
             sampleRate: 48000,
-            numberOfFrames: len,
             numberOfChannels: 2,
-            timestamp: Math.round((offset / 48000) * 1_000_000),
-            data: planar,
-          });
-          audioEncoder.encode(audioData);
-          audioData.close();
+            bitrate: 160_000,
+          }).catch(() => false);
+          hasAudioTrack = wasmAacOk;
+          usingWasmAac = wasmAacOk;
         }
       }
 
-      const frameDurationUs = Math.round(1_000_000 / fps);
-      const keyFrameInterval = fps * 2;
+      const target = new BufferTarget();
+      const output = new Output({
+        format: new Mp4OutputFormat({ fastStart: 'in-memory' }),
+        target,
+      });
+
+      const videoSource = new CanvasSource(compositeCanvas, {
+        codec: 'avc',
+        bitrate: targetBitrate,
+        keyFrameInterval: 2,
+        hardwareAcceleration: 'prefer-hardware',
+        fullCodecString: h264Config.codec,
+      });
+      output.addVideoTrack(videoSource, { frameRate: fps });
+
+      let audioSource: InstanceType<typeof AudioBufferSource> | null = null;
+      if (hasAudioTrack && mixedAudio) {
+        audioSource = new AudioBufferSource({
+          codec: 'aac',
+          bitrate: 160_000,
+        });
+        output.addAudioTrack(audioSource);
+      }
+
+      await output.start();
+
+      // Encode audio track first (fast offline encode) so Safari iOS finishes audio cleanly
+      if (audioSource && mixedAudio) {
+        emitProgress(
+          'audio',
+          0,
+          usingWasmAac
+            ? 'Encoding audio AAC 48 kHz (Safari iOS WASM)...'
+            : 'Encoding audio AAC 48 kHz...'
+        );
+        await audioSource.add(mixedAudio);
+        audioSource.close();
+      }
+
+      const frameDurationSec = 1 / fps;
+      const keyFrameIntervalFrames = fps * 2;
 
       for (let f = 0; f < totalFrames; f++) {
         if (signal.aborted) {
-          videoEncoder.close();
-          audioEncoder?.close();
+          await output.cancel().catch(() => {});
           throw new DOMException('Render dibatalkan.', 'AbortError');
         }
-        if (encoderError) throw encoderError;
 
         const sec = f / fps;
         await ctrl.seek(sec);
@@ -607,35 +638,26 @@ export async function renderSceneToMp4(
 
         compositeLayersOnto(doc, compositeCtx, width, height);
 
-        // Apply backpressure so mobile GPU queue stays small (prevents Safari OOM)
-        while (videoEncoder.encodeQueueSize > 6) {
-          await new Promise((r) => setTimeout(r, 8));
-        }
-
-        const frame = new VideoFrame(compositeCanvas, {
-          timestamp: f * frameDurationUs,
-          duration: frameDurationUs,
+        await videoSource.add(sec, frameDurationSec, {
+          keyFrame: f % keyFrameIntervalFrames === 0,
         });
-        videoEncoder.encode(frame, { keyFrame: f % keyFrameInterval === 0 });
-        frame.close();
 
         if (f % 3 === 0 || f === totalFrames - 1) {
           emitProgress(
             'encoding',
             f + 1,
-            `Encoding GPU H.264 (${width}×${height} @ ${fps} fps)`
+            `Encoding GPU H.264${hasAudioTrack ? ' + AAC' : ''} (${width}×${height} @ ${fps} fps)`
           );
         }
       }
 
       emitProgress('muxing', totalFrames, 'Menyusun container MP4 (fastStart)...');
-      await videoEncoder.flush();
-      videoEncoder.close();
-      if (audioEncoder) {
-        await audioEncoder.flush();
-        audioEncoder.close();
+      videoSource.close();
+      await output.finalize();
+
+      if (!target.buffer) {
+        throw new Error('Buffer MP4 kosong setelah finalize.');
       }
-      muxer.finalize();
 
       const blob = new Blob([target.buffer], { type: 'video/mp4' });
       const url = URL.createObjectURL(blob);
@@ -658,22 +680,49 @@ export async function renderSceneToMp4(
         height,
         fps,
         engine: 'webcodecs',
-        hasAudio: canEncodeAac,
+        hasAudio: hasAudioTrack,
       };
     }
 
-    // Fallback for browsers without WebCodecs VideoEncoder: canvas.captureStream + MediaRecorder
+    // Fallback for browsers without WebCodecs VideoEncoder: canvas.captureStream + Audio + MediaRecorder
     emitProgress(
       'encoding',
       0,
       'WebCodecs tidak tersedia — memakai fallback MediaRecorder...'
     );
 
-    const stream = compositeCanvas.captureStream(fps);
+    const videoStream = compositeCanvas.captureStream(fps);
+    const tracks: MediaStreamTrack[] = [...videoStream.getVideoTracks()];
+    let mrAudioCtx: AudioContext | null = null;
+    let mrAudioSource: AudioBufferSourceNode | null = null;
+    let mrHasAudio = false;
+
+    if (mixedAudio) {
+      try {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext })
+            .webkitAudioContext;
+        mrAudioCtx = new AudioCtx();
+        if (mrAudioCtx.state === 'suspended') {
+          await mrAudioCtx.resume().catch(() => {});
+        }
+        const dest = mrAudioCtx.createMediaStreamDestination();
+        mrAudioSource = mrAudioCtx.createBufferSource();
+        mrAudioSource.buffer = mixedAudio;
+        mrAudioSource.connect(dest);
+        tracks.push(...dest.stream.getAudioTracks());
+        mrHasAudio = dest.stream.getAudioTracks().length > 0;
+      } catch (err) {
+        console.warn('[Renderer] MediaRecorder audio attach failed:', err);
+      }
+    }
+
+    const combinedStream = new MediaStream(tracks);
     const mimeCandidates = [
       'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
       'video/mp4',
-      'video/webm;codecs=vp9',
+      'video/webm;codecs=vp9,opus',
       'video/webm',
     ];
     const mimeType =
@@ -681,7 +730,7 @@ export async function renderSceneToMp4(
       'video/webm';
 
     const chunks: BlobPart[] = [];
-    const recorder = new MediaRecorder(stream, {
+    const recorder = new MediaRecorder(combinedStream, {
       mimeType,
       videoBitsPerSecond: targetBitrate,
     });
@@ -694,11 +743,18 @@ export async function renderSceneToMp4(
     });
 
     recorder.start();
+    mrAudioSource?.start(0);
     const frameIntervalMs = 1000 / fps;
 
     for (let f = 0; f < totalFrames; f++) {
       if (signal.aborted) {
+        try {
+          mrAudioSource?.stop();
+        } catch {
+          // ignore
+        }
         recorder.stop();
+        await mrAudioCtx?.close().catch(() => {});
         throw new DOMException('Render dibatalkan.', 'AbortError');
       }
       const frameStart = performance.now();
@@ -720,8 +776,14 @@ export async function renderSceneToMp4(
     }
 
     emitProgress('muxing', totalFrames, 'Menyelesaikan video...');
+    try {
+      mrAudioSource?.stop();
+    } catch {
+      // ignore
+    }
     recorder.stop();
     await stopped;
+    await mrAudioCtx?.close().catch(() => {});
 
     const ext = mimeType.includes('mp4') ? 'mp4' : 'webm';
     const blob = new Blob(chunks, { type: mimeType });
@@ -745,7 +807,7 @@ export async function renderSceneToMp4(
       height,
       fps,
       engine: 'mediarecorder',
-      hasAudio: false,
+      hasAudio: mrHasAudio,
     };
   } finally {
     ctrl.showHud?.();

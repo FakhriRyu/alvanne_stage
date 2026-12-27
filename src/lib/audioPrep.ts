@@ -29,12 +29,31 @@ function getAudioContextClass(): typeof AudioContext {
 export async function decodeAudioArrayBuffer(
   arrayBuffer: ArrayBuffer
 ): Promise<AudioBuffer> {
+  // Slice so caller buffer stays intact (Safari detaches buffer on decode)
+  const copy = arrayBuffer.slice(0);
+
+  // OfflineAudioContext decodes cleanly on Safari iOS even outside a direct user gesture
+  const OfflineCtx =
+    window.OfflineAudioContext ||
+    (
+      window as unknown as {
+        webkitOfflineAudioContext?: typeof OfflineAudioContext;
+      }
+    ).webkitOfflineAudioContext;
+
+  if (OfflineCtx) {
+    try {
+      const offline = new OfflineCtx(2, 1, 48000);
+      return await offline.decodeAudioData(copy);
+    } catch {
+      // Fall through to standard AudioContext below
+    }
+  }
+
   const Ctx = getAudioContextClass();
   const ctx = new Ctx();
   try {
-    // Slice so caller buffer stays intact (Safari detaches buffer on decode)
-    const copy = arrayBuffer.slice(0);
-    return await ctx.decodeAudioData(copy);
+    return await ctx.decodeAudioData(arrayBuffer.slice(0));
   } finally {
     await ctx.close().catch(() => {});
   }

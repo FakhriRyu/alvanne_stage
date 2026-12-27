@@ -10,7 +10,7 @@ export default defineConfig({
       output: {
         manualChunks: {
           fflate: ['fflate'],
-          muxer: ['mp4-muxer'],
+          mediabunny: ['mediabunny'],
         },
       },
     },

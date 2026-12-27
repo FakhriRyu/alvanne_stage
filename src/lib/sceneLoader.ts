@@ -365,8 +365,21 @@ export async function finalizeVirtualScene(params: {
   let sceneAudioPath: string | null = null;
   let sceneAudioBuffer: ArrayBuffer | null = null;
 
+  const toArrayBuffer = (data: VirtualFileEntry['data']): ArrayBuffer | null => {
+    if (data instanceof ArrayBuffer) return data.slice(0);
+    if (data instanceof Uint8Array) {
+      const copy = new Uint8Array(data.byteLength);
+      copy.set(data);
+      return copy.buffer;
+    }
+    return null;
+  };
+
+  const audioCandidates: Array<{ entry: VirtualFileEntry; score: number; size: number }> = [];
+
   for (const e of params.entries) {
     const lower = normalizeRelativePath(e.path).toLowerCase();
+    const fileName = lower.split('/').pop() || '';
     if (lower === 'caption.txt' || lower.endsWith('/caption.txt')) {
       captionText =
         typeof e.data === 'string'
@@ -375,21 +388,29 @@ export async function finalizeVirtualScene(params: {
               e.data instanceof Uint8Array ? e.data : new Uint8Array(e.data)
             );
     }
-    if (
-      !sceneAudioBuffer &&
-      /^(?:vo|voice|voiceover|narration|audio).*\.(wav|mp3|m4a|ogg)$/i.test(
-        lower.split('/').pop() || ''
-      )
-    ) {
-      sceneAudioPath = e.path;
-      if (e.data instanceof ArrayBuffer) {
-        sceneAudioBuffer = e.data.slice(0);
-      } else if (e.data instanceof Uint8Array) {
-        const copy = new Uint8Array(e.data.byteLength);
-        copy.set(e.data);
-        sceneAudioBuffer = copy.buffer;
+    if (/\.(wav|mp3|m4a|ogg|aac)$/i.test(fileName)) {
+      const size =
+        e.data instanceof ArrayBuffer
+          ? e.data.byteLength
+          : e.data instanceof Uint8Array
+            ? e.data.byteLength
+            : 0;
+      let score = 1;
+      if (/^(?:vo|voice|voiceover|narasi|narration|speech)/.test(fileName)) {
+        score = 3;
+      } else if (/(?:vo|voice|narasi|narration|audio|bgm|music)/.test(fileName)) {
+        score = 2;
       }
+      audioCandidates.push({ entry: e, score, size });
     }
+  }
+
+  if (audioCandidates.length > 0) {
+    // Prefer explicit VO names, then largest audio file in the scene folder
+    audioCandidates.sort((a, b) => b.score - a.score || b.size - a.size);
+    const best = audioCandidates[0].entry;
+    sceneAudioPath = best.path;
+    sceneAudioBuffer = toArrayBuffer(best.data);
   }
 
   return {
