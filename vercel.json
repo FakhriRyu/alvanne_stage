@@ -1,0 +1,17 @@
+{
+  "rewrites": [
+    {
+      "source": "/((?!sw\\.js|virtual-stage/|assets/|favicon\\.svg).*)",
+      "destination": "/index.html"
+    }
+  ],
+  "headers": [
+    {
+      "source": "/sw.js",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-cache" },
+        { "key": "Service-Worker-Allowed", "value": "/" }
+      ]
+    }
+  ]
+}
