@@ -180,6 +180,38 @@ function injectErrorBridge(htmlText: string, sessionId: string): string {
         };
       }
     }
+
+    // Safari/WebKit OfflineAudioContext BiquadFilterNode anti-bypass / anti-blowup guard:
+    // Commits static .frequency.value / .Q.value via setValueAtTime(..., 0) on connect()
+    // and clamps safely below Nyquist so white-noise shakers/hi-hats never explode.
+    var OffCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    if (OffCtx && OffCtx.prototype && typeof OffCtx.prototype.createBiquadFilter === 'function') {
+      var origCreateFilter = OffCtx.prototype.createBiquadFilter;
+      OffCtx.prototype.createBiquadFilter = function() {
+        var filter = origCreateFilter.apply(this, arguments);
+        var sr = this.sampleRate || 48000;
+        var maxFreq = Math.min(20000, sr * 0.45);
+        var origConnect = filter.connect;
+        var committed = false;
+        filter.connect = function() {
+          if (!committed) {
+            committed = true;
+            try {
+              var fVal = filter.frequency.value;
+              if (Number.isFinite(fVal)) {
+                filter.frequency.setValueAtTime(Math.max(20, Math.min(maxFreq, fVal)), 0);
+              }
+              var qVal = filter.Q.value;
+              if (Number.isFinite(qVal)) {
+                filter.Q.setValueAtTime(Math.max(0.001, Math.min(12, qVal)), 0);
+              }
+            } catch(e) {}
+          }
+          return origConnect.apply(this, arguments);
+        };
+        return filter;
+      };
+    }
   } catch(e) {}
 })();
 </script>`;

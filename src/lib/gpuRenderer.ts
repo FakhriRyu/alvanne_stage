@@ -531,7 +531,7 @@ function tameBgmTransients(left: Float32Array, right: Float32Array, sampleRate: 
 }
 
 export interface BgmPreviewReport {
-  audioUrl: string;
+  audioBuffer: AudioBuffer;
   durationSec: number;
   sampleRate: number;
   rawPeakDb: number;
@@ -540,28 +540,68 @@ export interface BgmPreviewReport {
 }
 
 /**
- * Extracts & inspects renderAudioMixWav() directly so users can preview BGM/SFX
- * and check for clipping/glitches before starting a full video render.
+ * Extracts & inspects renderAudioMixWav() directly into a Web Audio AudioBuffer
+ * so Safari iOS can play it reliably via AudioContext (without iOS blob:<audio> issues).
  */
 export async function inspectSceneBgmAudio(
-  iframe: HTMLIFrameElement
+  iframe: HTMLIFrameElement,
+  durationSec?: number
 ): Promise<BgmPreviewReport> {
-  const inspection = inspectSceneIframe(iframe);
+  const inspection = inspectSceneIframe(iframe, durationSec);
   if (!inspection.controller?.renderAudioMixWav) {
     throw new Error('Scene ini tidak memiliki renderAudioMixWav().');
   }
   const b64 = await inspection.controller.renderAudioMixWav();
   const raw = base64ToArrayBuffer(b64);
   const pcm = await decodeToPcm(raw);
-  const blob = new Blob([raw], { type: 'audio/wav' });
+  const targetRate = 48000;
+  const totalSamples = Math.max(1, Math.ceil(pcm.durationSec * targetRate));
+  const [l, r] = resampleToStereo(pcm, targetRate, totalSamples);
+  tameBgmTransients(l, r, targetRate);
+  for (let i = 0; i < totalSamples; i++) {
+    l[i] = applySoftLimiter(l[i], 0.72, 0.87);
+    r[i] = applySoftLimiter(r[i], 0.72, 0.87);
+  }
+  const audioBuffer = createStereoAudioBuffer(l, r, targetRate);
   return {
-    audioUrl: URL.createObjectURL(blob),
+    audioBuffer,
     durationSec: pcm.durationSec,
     sampleRate: pcm.sampleRate,
     rawPeakDb: pcm.rawPeak > 0 ? 20 * Math.log10(pcm.rawPeak) : -96,
     rawRmsDb: pcm.rawRms > 0 ? 20 * Math.log10(pcm.rawRms) : -96,
     repairedGlitches: pcm.repairedGlitches,
   };
+}
+
+function createStereoAudioBuffer(
+  outL: Float32Array,
+  outR: Float32Array,
+  sampleRate: number
+): AudioBuffer {
+  let audioBuffer: AudioBuffer;
+  try {
+    audioBuffer = new AudioBuffer({
+      numberOfChannels: 2,
+      length: outL.length,
+      sampleRate,
+    });
+  } catch {
+    const OfflineCtx =
+      window.OfflineAudioContext ||
+      (
+        window as unknown as {
+          webkitOfflineAudioContext: typeof OfflineAudioContext;
+        }
+      ).webkitOfflineAudioContext;
+    audioBuffer = new OfflineCtx(2, 1, sampleRate).createBuffer(
+      2,
+      outL.length,
+      sampleRate
+    );
+  }
+  audioBuffer.copyToChannel(outL as Float32Array<ArrayBuffer>, 0);
+  audioBuffer.copyToChannel(outR as Float32Array<ArrayBuffer>, 1);
+  return audioBuffer;
 }
 
 /**
@@ -630,30 +670,7 @@ async function buildMixedAudioBuffer(params: {
     outR[i] = applySoftLimiter(r, 0.72, 0.87);
   }
 
-  let audioBuffer: AudioBuffer;
-  try {
-    audioBuffer = new AudioBuffer({
-      numberOfChannels: 2,
-      length: totalSamples,
-      sampleRate,
-    });
-  } catch {
-    const OfflineCtx =
-      window.OfflineAudioContext ||
-      (
-        window as unknown as {
-          webkitOfflineAudioContext: typeof OfflineAudioContext;
-        }
-      ).webkitOfflineAudioContext;
-    audioBuffer = new OfflineCtx(2, 1, sampleRate).createBuffer(
-      2,
-      totalSamples,
-      sampleRate
-    );
-  }
-  audioBuffer.copyToChannel(outL, 0);
-  audioBuffer.copyToChannel(outR, 1);
-  return audioBuffer;
+  return createStereoAudioBuffer(outL, outR, sampleRate);
 }
 
 async function pickSupportedH264Config(
@@ -700,6 +717,7 @@ export interface RenderJobOptions {
   voWavBuffer: ArrayBuffer | null;
   includeSceneAudioMix: boolean;
   bgmVolume?: number;
+  forceWasmAac?: boolean;
   signal: AbortSignal;
   onProgress: (p: RenderProgress) => void;
 }
@@ -746,6 +764,7 @@ export async function renderSceneToMp4(
     voWavBuffer,
     includeSceneAudioMix,
     bgmVolume = 0.35,
+    forceWasmAac = false,
     signal,
     onProgress,
   } = options;
@@ -874,15 +893,17 @@ export async function renderSceneToMp4(
       } = await import('mediabunny');
 
       // Check native WebCodecs AAC support; on Safari iOS 16.4–18.x where AudioEncoder
-      // is unavailable, dynamically register lightweight WASM AAC-LC encoder!
+      // is unavailable (or when forceWasmAac is enabled), register WASM AAC-LC encoder!
       let hasAudioTrack = false;
       let usingWasmAac = false;
       if (mixedAudio) {
-        const nativeAacOk = await canEncodeAudio('aac', {
-          sampleRate: 48000,
-          numberOfChannels: 2,
-          bitrate: 160_000,
-        }).catch(() => false);
+        const nativeAacOk = forceWasmAac
+          ? false
+          : await canEncodeAudio('aac', {
+              sampleRate: 48000,
+              numberOfChannels: 2,
+              bitrate: 160_000,
+            }).catch(() => false);
 
         if (nativeAacOk) {
           hasAudioTrack = true;
@@ -1007,6 +1028,11 @@ export async function renderSceneToMp4(
         fps,
         engine: 'webcodecs',
         hasAudio: hasAudioTrack,
+        audioEncoderKind: hasAudioTrack
+          ? usingWasmAac
+            ? 'wasm'
+            : 'native'
+          : 'none',
       };
     }
 

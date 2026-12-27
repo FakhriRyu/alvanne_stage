@@ -47,8 +47,15 @@
   let includeVo = $state(true);
   let includeSceneAudioMix = $state(true);
   let bgmVolume = $state(0.35);
+  let forceWasmAac = $state(false);
+  let showAudioDiag = $state(false);
   let bgmPreview = $state<BgmPreviewReport | null>(null);
   let checkingBgm = $state(false);
+  let bgmPlaying = $state(false);
+
+  let previewAudioCtx: AudioContext | null = null;
+  let previewSource: AudioBufferSourceNode | null = null;
+  let previewGain: GainNode | null = null;
 
   let isRendering = $state(false);
   let progress = $state<RenderProgress | null>(null);
@@ -56,20 +63,70 @@
   let abortCtrl = $state<AbortController | null>(null);
   let copiedCaption = $state(false);
 
+  function stopBgmPreview() {
+    try {
+      previewSource?.stop();
+    } catch {
+      // ignore
+    }
+    previewSource = null;
+    bgmPlaying = false;
+  }
+
   $effect(() => {
     loadedScene?.sessionId;
-    if (bgmPreview?.audioUrl) {
-      URL.revokeObjectURL(bgmPreview.audioUrl);
-    }
+    stopBgmPreview();
     bgmPreview = null;
+  });
+
+  // Update preview volume live when user drags the BGM slider
+  $effect(() => {
+    if (previewGain && previewAudioCtx) {
+      previewGain.gain.setTargetAtTime(bgmVolume, previewAudioCtx.currentTime, 0.02);
+    }
   });
 
   async function handleCheckBgm() {
     if (!iframeEl) return;
+    if (bgmPlaying) {
+      stopBgmPreview();
+      return;
+    }
+
+    // Unlock AudioContext synchronously inside click/tap gesture for Safari iOS!
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext })
+        .webkitAudioContext;
+    if (!previewAudioCtx || previewAudioCtx.state === 'closed') {
+      previewAudioCtx = new AudioCtx();
+    }
+    if (previewAudioCtx.state === 'suspended') {
+      previewAudioCtx.resume().catch(() => {});
+    }
+
     checkingBgm = true;
     try {
-      if (bgmPreview?.audioUrl) URL.revokeObjectURL(bgmPreview.audioUrl);
-      bgmPreview = await inspectSceneBgmAudio(iframeEl);
+      const report = bgmPreview ?? (await inspectSceneBgmAudio(iframeEl, durationSec));
+      bgmPreview = report;
+
+      if (previewAudioCtx.state === 'suspended') {
+        await previewAudioCtx.resume();
+      }
+      stopBgmPreview();
+      const src = previewAudioCtx.createBufferSource();
+      src.buffer = report.audioBuffer;
+      const gain = previewAudioCtx.createGain();
+      gain.gain.setValueAtTime(Math.max(0.05, bgmVolume), previewAudioCtx.currentTime);
+      src.connect(gain);
+      gain.connect(previewAudioCtx.destination);
+      src.onended = () => {
+        bgmPlaying = false;
+      };
+      previewSource = src;
+      previewGain = gain;
+      src.start(0);
+      bgmPlaying = true;
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Gagal cek audio BGM/SFX.');
     } finally {
@@ -138,6 +195,7 @@
         voWavBuffer: activeVoBuffer,
         includeSceneAudioMix,
         bgmVolume,
+        forceWasmAac,
         signal: ac.signal,
         onProgress: (p) => {
           progress = p;
@@ -405,27 +463,52 @@
                 disabled={checkingBgm}
                 onclick={handleCheckBgm}
               >
-                <Icon name="audio" size={13} />
-                <span>{checkingBgm ? 'Mengecek...' : 'Tes BGM/SFX'}</span>
+                <Icon name={bgmPlaying ? 'pause' : 'play'} size={12} />
+                <span>{checkingBgm ? 'Memuat...' : bgmPlaying ? 'Stop BGM/SFX' : 'Putar Tes BGM/SFX'}</span>
               </button>
             </div>
 
             {#if bgmPreview}
-              <div class="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 space-y-2">
+              <div class="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2.5">
                 <div class="flex flex-wrap items-center justify-between gap-2 text-[12px]">
-                  <span class="font-medium text-[var(--text-primary)]">Preview Track BGM/SFX (renderAudioMixWav)</span>
+                  <span class="font-medium text-[var(--text-primary)]">
+                    Diagnostik BGM/SFX ({bgmPreview.durationSec.toFixed(1)}s · {bgmPreview.sampleRate} Hz)
+                  </span>
                   <div class="flex flex-wrap items-center gap-1.5 font-mono-notion">
                     <span class="notion-pill pill-gray">Peak {bgmPreview.rawPeakDb.toFixed(1)} dB</span>
-                    <span class="notion-pill pill-green">Auto-Limiter -1.2 dBTP</span>
+                    <span class="notion-pill pill-gray">RMS {bgmPreview.rawRmsDb.toFixed(1)} dB</span>
+                    <span class="notion-pill pill-green">Limiter -1.2 dBTP</span>
                     {#if bgmPreview.repairedGlitches > 0}
                       <span class="notion-pill pill-amber">{bgmPreview.repairedGlitches} glitch diperbaiki</span>
                     {/if}
                   </div>
                 </div>
-                <audio controls src={bgmPreview.audioUrl} class="h-9 w-full"></audio>
               </div>
             {/if}
           {/if}
+
+          <div>
+            <button
+              type="button"
+              onclick={() => (showAudioDiag = !showAudioDiag)}
+              class="inline-flex items-center gap-1 text-[12px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <Icon name={showAudioDiag ? 'chevron-down' : 'chevron-right'} size={12} />
+              <span>Opsi Encoder Audio Lanjutan</span>
+            </button>
+            {#if showAudioDiag}
+              <div class="mt-2 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-callout)] px-3 py-2 text-[12.5px]">
+                <label class="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    bind:checked={forceWasmAac}
+                    class="accent-[var(--accent)]"
+                  />
+                  <span>Paksa encoder AAC WASM (nonaktifkan AudioEncoder bawaan browser)</span>
+                </label>
+              </div>
+            {/if}
+          </div>
         </div>
 
         <!-- Primary 1-Click Render CTA -->
@@ -543,7 +626,9 @@
             <span class="notion-pill pill-gray">{renderOutput.width}×{renderOutput.height}</span>
             <span class="notion-pill pill-gray">{formatBytes(renderOutput.sizeBytes)}</span>
             <span class="notion-pill {renderOutput.hasAudio ? 'pill-green' : 'pill-amber'}">
-              {renderOutput.hasAudio ? 'Audio AAC 48kHz' : 'Tanpa Audio'}
+              {renderOutput.hasAudio
+                ? `Audio AAC 48kHz${renderOutput.audioEncoderKind === 'wasm' ? ' (WASM)' : renderOutput.audioEncoderKind === 'native' ? ' (Native)' : ''}`
+                : 'Tanpa Audio'}
             </span>
             <span class="notion-pill pill-green">Selesai {renderOutput.renderElapsedSec.toFixed(1)}s</span>
           </div>

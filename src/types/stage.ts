@@ -150,4 +150,5 @@ export interface RenderOutput {
   fps: RenderFps;
   engine: 'webcodecs' | 'mediarecorder';
   hasAudio: boolean;
+  audioEncoderKind?: 'native' | 'wasm' | 'mediarecorder' | 'none';
 }
