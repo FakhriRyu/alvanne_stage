@@ -1,12 +1,7 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
-import type { CachedAudioEntry, RepoRecord } from '../types/stage';
+import type { CachedAudioEntry } from '../types/stage';
 
 interface AlvvaneStageDB extends DBSchema {
-  repos: {
-    key: string;
-    value: RepoRecord;
-    indexes: { 'by-updated': number };
-  };
   audioCache: {
     key: string;
     value: CachedAudioEntry;
@@ -26,10 +21,6 @@ function getDb(): Promise<IDBPDatabase<AlvvaneStageDB>> {
   if (!dbPromise) {
     dbPromise = openDB<AlvvaneStageDB>(DB_NAME, DB_VERSION, {
       upgrade(db) {
-        if (!db.objectStoreNames.contains('repos')) {
-          const store = db.createObjectStore('repos', { keyPath: 'id' });
-          store.createIndex('by-updated', 'updatedAt');
-        }
         if (!db.objectStoreNames.contains('audioCache')) {
           db.createObjectStore('audioCache', { keyPath: 'id' });
         }
@@ -65,35 +56,6 @@ export async function clearCachedAudio(): Promise<void> {
   try {
     const db = await getDb();
     await db.delete('audioCache', 'latest-vo');
-  } catch {
-    // ignore
-  }
-}
-
-export async function saveRepoRecord(record: RepoRecord): Promise<void> {
-  try {
-    const db = await getDb();
-    await db.put('repos', record);
-  } catch (err) {
-    console.warn('[Alvvane Storage] Failed to save repo:', err);
-  }
-}
-
-export async function listRepoRecords(): Promise<RepoRecord[]> {
-  try {
-    const db = await getDb();
-    const all = await db.getAllFromIndex('repos', 'by-updated');
-    return all.reverse().slice(0, 12);
-  } catch (err) {
-    console.warn('[Alvvane Storage] Failed to list repos:', err);
-    return [];
-  }
-}
-
-export async function deleteRepoRecord(id: string): Promise<void> {
-  try {
-    const db = await getDb();
-    await db.delete('repos', id);
   } catch {
     // ignore
   }

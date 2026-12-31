@@ -59,28 +59,10 @@ export interface CachedAudioEntry {
   settings: AudioPrepSettings;
 }
 
-export interface RepoRecord {
-  id: string; // owner/repo
-  owner: string;
-  repo: string;
-  branch: string;
-  lastEpisodePath?: string;
-  token?: string;
-  updatedAt: number;
-}
-
-export interface EpisodeOption {
-  path: string; // '' for root, or 'episodes/view-tower-bengkulu'
-  label: string;
-  fileCount: number;
-  hasCaption: boolean;
-  hasAudio: boolean;
-}
-
 export interface LoadedScene {
   sessionId: string;
   name: string;
-  sourceType: 'github' | 'zip' | 'local' | 'demo';
+  sourceType: 'zip';
   sourceLabel: string;
   entryUrl: string; // /virtual-stage/<sessionId>/index.html
   files: string[];
@@ -88,13 +70,6 @@ export interface LoadedScene {
   sceneAudioPath: string | null;
   sceneAudioBuffer: ArrayBuffer | null;
   loadedAt: number;
-  githubMeta?: {
-    owner: string;
-    repo: string;
-    branch: string;
-    episodePath: string;
-    token?: string;
-  };
 }
 
 export interface StageController {

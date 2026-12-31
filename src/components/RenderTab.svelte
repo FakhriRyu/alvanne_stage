@@ -10,7 +10,6 @@
     RenderQuality,
   } from '../types/stage';
   import {
-    checkWebCodecsSupport,
     getTargetDimensions,
     inspectSceneBgmAudio,
     renderSceneToMp4,
@@ -48,7 +47,7 @@
   let includeSceneAudioMix = $state(true);
   let bgmVolume = $state(0.35);
   let forceWasmAac = $state(false);
-  let showAudioDiag = $state(false);
+  let showAdvanced = $state(false);
   let bgmPreview = $state<BgmPreviewReport | null>(null);
   let checkingBgm = $state(false);
   let bgmPlaying = $state(false);
@@ -79,7 +78,6 @@
     bgmPreview = null;
   });
 
-  // Update preview volume live when user drags the BGM slider
   $effect(() => {
     if (previewGain && previewAudioCtx) {
       previewGain.gain.setTargetAtTime(bgmVolume, previewAudioCtx.currentTime, 0.02);
@@ -93,7 +91,6 @@
       return;
     }
 
-    // Unlock AudioContext synchronously inside click/tap gesture for Safari iOS!
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext })
@@ -128,52 +125,45 @@
       src.start(0);
       bgmPlaying = true;
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Gagal cek audio BGM/SFX.');
+      notify(err instanceof Error ? err.message : 'Gagal tes BGM.');
     } finally {
       checkingBgm = false;
     }
   }
 
-  const support = checkWebCodecsSupport();
   const dims = $derived(getTargetDimensions(effectiveAspect, quality));
   const durationSec = $derived(stageInspection?.durationSec ?? 10);
 
-  // Choose best available VO: Tab 1 cached VO takes priority, else scene folder VO
   const activeVoBuffer = $derived(
     includeVo
       ? (cachedAudio?.wavBuffer ?? loadedScene?.sceneAudioBuffer ?? null)
       : null
   );
-  const activeVoSourceLabel = $derived(
-    !includeVo
-      ? 'Dimatikan'
-      : cachedAudio
-        ? `VO Tab 1 (${cachedAudio.trimmedDuration.toFixed(1)}s)`
-        : loadedScene?.sceneAudioPath
-          ? `VO Folder (${loadedScene.sceneAudioPath})`
-          : 'Tidak ada VO'
+  const voTag = $derived(
+    cachedAudio
+      ? `VO ${cachedAudio.trimmedDuration.toFixed(1)}s`
+      : loadedScene?.sceneAudioPath
+        ? 'VO ZIP'
+        : 'Tanpa VO'
   );
 
   function formatBytes(bytes: number): string {
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
 
   function formatEta(sec: number | null): string {
     if (sec === null || !Number.isFinite(sec)) return '--';
-    if (sec < 60) return `${Math.ceil(sec)} dtk`;
-    const m = Math.floor(sec / 60);
-    const s = Math.ceil(sec % 60);
-    return `${m}m ${s}d`;
+    if (sec < 60) return `${Math.ceil(sec)}d`;
+    return `${Math.floor(sec / 60)}m ${Math.ceil(sec % 60)}d`;
   }
 
   async function handleStartRender() {
     if (!loadedScene || !iframeEl) {
-      notify('Muat scene terlebih dahulu di Tab 2 (Load & Preview).');
+      notify('Upload .zip dulu di Preview.');
       return;
     }
 
-    // Revoke previous video blob URL cleanly
     if (renderOutput?.url) {
       URL.revokeObjectURL(renderOutput.url);
     }
@@ -202,17 +192,13 @@
         },
       });
       onRenderComplete(output);
-      notify(
-        `MP4 selesai dirender dalam ${output.renderElapsedSec.toFixed(1)} detik!`
-      );
+      notify(`Selesai (${output.renderElapsedSec.toFixed(1)}s)`);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
-        notify('Render dibatalkan');
+        notify('Dibatalkan');
       } else {
         renderError =
-          err instanceof Error
-            ? err.message
-            : 'Gagal merender video. Coba preset 720p Fast jika memori HP terbatas.';
+          err instanceof Error ? err.message : 'Gagal render. Coba 720p.';
       }
     } finally {
       isRendering = false;
@@ -234,17 +220,15 @@
       try {
         await navigator.share({
           files: [file],
-          title: loadedScene?.name ?? 'Alvvane Stage Video',
+          title: loadedScene?.name ?? 'Alvvane Stage',
           text: loadedScene?.captionText ?? undefined,
         });
-        notify('Menu Simpan ke Galeri / Share terbuka');
         return;
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
       }
     }
 
-    // Fallback to direct download on desktop browsers
     handleDownloadMp4();
   }
 
@@ -254,7 +238,7 @@
     a.href = renderOutput.url;
     a.download = renderOutput.fileName;
     a.click();
-    notify(`Mengunduh ${renderOutput.fileName}`);
+    notify('Mengunduh MP4');
   }
 
   async function handleCopyCaption() {
@@ -262,191 +246,103 @@
     try {
       await navigator.clipboard.writeText(loadedScene.captionText);
       copiedCaption = true;
-      notify('Caption berhasil disalin!');
-      setTimeout(() => (copiedCaption = false), 2200);
+      notify('Caption disalin');
+      setTimeout(() => (copiedCaption = false), 2000);
     } catch {
-      notify('Gagal menyalin caption otomatis.');
+      notify('Gagal menyalin');
     }
   }
 </script>
 
-<div class="mx-auto w-full max-w-[820px] px-4 sm:px-10 py-8 sm:py-12 pb-28 lg:pb-16">
-  <!-- Notion Page Header -->
-  <div class="mb-6">
-    <div class="mb-2 flex items-center gap-2 text-xs font-medium text-[var(--text-muted)]">
-      <span class="notion-pill pill-gray">Tahap 3 / 3</span>
-      <span>GPU Perangkat (WebCodecs) → Galeri HP</span>
-    </div>
-    <h1 class="text-[28px] sm:text-[34px] font-bold tracking-[-0.025em] leading-tight text-[var(--text-primary)]">
-      Render MP4 &amp; Export
-    </h1>
-    <p class="mt-1.5 text-[14.5px] text-[var(--text-secondary)]">
-      Render deterministik frame-by-frame langsung memakai GPU HP/Laptop (<code class="font-mono-notion rounded bg-[var(--pill-gray-bg)] px-1.5 py-0.5 text-[12.5px]">H.264 + AAC 48 kHz</code>) — tanpa antre server, siap simpan ke Galeri.
-    </p>
-  </div>
-
+<div class="mx-auto w-full max-w-[680px] px-3 sm:px-5 py-5 space-y-3">
   {#if !loadedScene}
-    <div class="notion-callout flex flex-col items-start gap-3 sm:flex-row sm:items-center sm:justify-between">
-      <div class="text-[13.5px] text-[var(--text-secondary)]">
-        <strong class="font-medium text-[var(--text-primary)]">Scene belum dimuat.</strong>
-        Buka <strong>Tab 2: Load &amp; Preview</strong> dulu untuk memuat proyek dari GitHub, ZIP, atau Demo Scene.
-      </div>
-      <button
-        type="button"
-        class="notion-btn notion-btn-primary shrink-0"
-        onclick={onGoToPreview}
-      >
-        <span>Ke Load &amp; Preview</span>
-        <Icon name="arrow-right" size={14} />
+    <div class="notion-callout flex items-center justify-between gap-3">
+      <span class="text-[13px] text-[var(--text-secondary)]">Belum ada scene .zip.</span>
+      <button type="button" class="notion-btn notion-btn-primary shrink-0" onclick={onGoToPreview}>
+        <Icon name="upload" size={13} />
+        <span>Upload ZIP</span>
       </button>
     </div>
   {:else}
-    <!-- Notion Properties Summary -->
-    <div class="mb-6 border-y border-[var(--border-hairline)] py-3">
-      <div class="notion-prop-row">
-        <div class="flex items-center gap-2 text-[var(--text-secondary)]">
-          <Icon name="film" size={14} />
-          <span>Scene Target</span>
-        </div>
-        <div class="flex flex-wrap items-center gap-1.5">
-          <span class="font-medium text-[var(--text-primary)]">{loadedScene.name}</span>
-          <span class="notion-pill pill-blue font-mono-notion">
-            {dims.width}×{dims.height} ({effectiveAspect})
-          </span>
-          <span class="notion-pill pill-gray font-mono-notion">
-            {durationSec.toFixed(1)}s · {Math.round(durationSec * fps)} frame
-          </span>
-        </div>
-      </div>
-
-      <div class="notion-prop-row">
-        <div class="flex items-center gap-2 text-[var(--text-secondary)]">
-          <Icon name="cpu" size={14} />
-          <span>Render Engine</span>
-        </div>
-        <div class="flex flex-wrap items-center gap-1.5">
-          {#if support.videoEncoder}
-            <span class="notion-pill pill-green">WebCodecs GPU (H.264 + AAC{support.audioEncoder ? '' : ' Safari WASM'})</span>
-          {:else}
-            <span class="notion-pill pill-amber">Fallback MediaRecorder</span>
-          {/if}
-          {#if support.wakeLock}
-            <span class="notion-pill pill-gray">Wake Lock Siap</span>
-          {/if}
-        </div>
-      </div>
-
-      <div class="notion-prop-row">
-        <div class="flex items-center gap-2 text-[var(--text-secondary)]">
-          <Icon name="audio" size={14} />
-          <span>Audio Mix</span>
-        </div>
-        <div class="flex flex-wrap items-center gap-1.5">
-          <span class="notion-pill {activeVoBuffer ? 'pill-green' : 'pill-gray'}">
-            {activeVoSourceLabel}
-          </span>
-          {#if stageInspection?.hasAudioMix}
-            <span class="notion-pill {includeSceneAudioMix ? 'pill-purple' : 'pill-gray'}">
-              BGM/SFX: {includeSceneAudioMix ? 'Aktif' : 'Nonaktif'}
-            </span>
-          {/if}
-        </div>
-      </div>
+    <!-- Compact Info Strip -->
+    <div class="flex flex-wrap items-center gap-1.5 text-[12px]">
+      <span class="truncate text-[13.5px] font-semibold text-[var(--text-primary)] max-w-[200px]">
+        {loadedScene.name}
+      </span>
+      <span class="notion-pill pill-blue font-mono-notion">{dims.width}×{dims.height}</span>
+      <span class="notion-pill pill-gray font-mono-notion">{durationSec.toFixed(1)}s</span>
+      <span class="notion-pill {activeVoBuffer ? 'pill-green' : 'pill-gray'}">{voTag}</span>
     </div>
 
-    <!-- Preset Selector Card (Notion Clean Controls) -->
+    <!-- Settings Card -->
     {#if !isRendering}
-      <div class="mb-6 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 sm:p-5">
-        <div class="grid grid-cols-1 gap-5 sm:grid-cols-2">
-          <!-- Quality Preset -->
+      <div class="rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 space-y-3">
+        <!-- Resolution & FPS Inline -->
+        <div class="grid grid-cols-2 gap-2.5">
           <div>
-            <div class="mb-2 text-[12.5px] font-medium text-[var(--text-secondary)]">
-              Resolusi Output
-            </div>
-            <div class="grid grid-cols-2 gap-2">
+            <div class="mb-1 text-[11.5px] text-[var(--text-muted)]">Resolusi</div>
+            <div class="grid grid-cols-2 gap-1 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-callout)] p-0.5 text-[12.5px]">
               <button
                 type="button"
                 onclick={() => (quality = '1080p')}
-                class="rounded-[6px] border px-3 py-2.5 text-left transition cursor-pointer {quality === '1080p'
-                  ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
-                  : 'border-[var(--border-hairline)] bg-[var(--bg-callout)] hover:bg-[var(--bg-hover)]'}"
+                class="rounded-[4px] py-1 font-medium cursor-pointer {quality === '1080p'
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs'
+                  : 'text-[var(--text-secondary)]'}"
               >
-                <div class="text-[13.5px] font-semibold text-[var(--text-primary)]">1080p HD</div>
-                <div class="text-[11.5px] text-[var(--text-secondary)]">Tajam · TikTok &amp; Reels</div>
+                1080p
               </button>
               <button
                 type="button"
                 onclick={() => (quality = '720p')}
-                class="rounded-[6px] border px-3 py-2.5 text-left transition cursor-pointer {quality === '720p'
-                  ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
-                  : 'border-[var(--border-hairline)] bg-[var(--bg-callout)] hover:bg-[var(--bg-hover)]'}"
+                class="rounded-[4px] py-1 font-medium cursor-pointer {quality === '720p'
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs'
+                  : 'text-[var(--text-secondary)]'}"
               >
-                <div class="text-[13.5px] font-semibold text-[var(--text-primary)]">720p Fast</div>
-                <div class="text-[11.5px] text-[var(--text-secondary)]">Super cepat &amp; hemat RAM</div>
+                720p
               </button>
             </div>
           </div>
 
-          <!-- FPS Preset -->
           <div>
-            <div class="mb-2 text-[12.5px] font-medium text-[var(--text-secondary)]">
-              Frame Rate (FPS)
-            </div>
-            <div class="grid grid-cols-2 gap-2">
+            <div class="mb-1 text-[11.5px] text-[var(--text-muted)]">FPS</div>
+            <div class="grid grid-cols-2 gap-1 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-callout)] p-0.5 text-[12.5px]">
               <button
                 type="button"
                 onclick={() => (fps = 30)}
-                class="rounded-[6px] border px-3 py-2.5 text-left transition cursor-pointer {fps === 30
-                  ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
-                  : 'border-[var(--border-hairline)] bg-[var(--bg-callout)] hover:bg-[var(--bg-hover)]'}"
+                class="rounded-[4px] py-1 font-medium cursor-pointer {fps === 30
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs'
+                  : 'text-[var(--text-secondary)]'}"
               >
-                <div class="text-[13.5px] font-semibold text-[var(--text-primary)]">30 fps</div>
-                <div class="text-[11.5px] text-[var(--text-secondary)]">Standar mulus</div>
+                30 fps
               </button>
               <button
                 type="button"
                 onclick={() => (fps = 25)}
-                class="rounded-[6px] border px-3 py-2.5 text-left transition cursor-pointer {fps === 25
-                  ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
-                  : 'border-[var(--border-hairline)] bg-[var(--bg-callout)] hover:bg-[var(--bg-hover)]'}"
+                class="rounded-[4px] py-1 font-medium cursor-pointer {fps === 25
+                  ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs'
+                  : 'text-[var(--text-secondary)]'}"
               >
-                <div class="text-[13.5px] font-semibold text-[var(--text-primary)]">25 fps</div>
-                <div class="text-[11.5px] text-[var(--text-secondary)]">20% lebih cepat</div>
+                25 fps
               </button>
             </div>
           </div>
         </div>
 
-        <!-- Audio Mix Checkboxes & BGM Volume Control -->
-        <div class="mt-4 space-y-3 border-t border-[var(--border-hairline)] pt-3.5 text-[13px]">
-          <div class="flex flex-wrap items-center gap-4">
-            <label class="inline-flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                bind:checked={includeVo}
-                class="accent-[var(--accent)]"
-              />
-              <span>Sertakan Voiceover (VO)</span>
+        <!-- Audio Toggles -->
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-[var(--border-hairline)] pt-2.5 text-[12.5px]">
+          <label class="inline-flex items-center gap-1.5 cursor-pointer">
+            <input type="checkbox" bind:checked={includeVo} class="accent-[var(--accent)]" />
+            <span>VO</span>
+          </label>
+
+          {#if stageInspection?.hasAudioMix}
+            <label class="inline-flex items-center gap-1.5 cursor-pointer">
+              <input type="checkbox" bind:checked={includeSceneAudioMix} class="accent-[var(--accent)]" />
+              <span>BGM</span>
             </label>
 
-            {#if stageInspection?.hasAudioMix}
-              <label class="inline-flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  bind:checked={includeSceneAudioMix}
-                  class="accent-[var(--accent)]"
-                />
-                <span>Sertakan BGM/SFX otomatis (<code class="font-mono-notion text-[12px]">renderAudioMixWav</code>)</span>
-              </label>
-            {/if}
-          </div>
-
-          {#if stageInspection?.hasAudioMix && includeSceneAudioMix}
-            <div class="flex flex-wrap items-center justify-between gap-3 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-callout)] px-3 py-2.5">
-              <label class="flex flex-1 min-w-[200px] items-center gap-3 text-[12.5px]">
-                <span class="text-[var(--text-secondary)] whitespace-nowrap">
-                  Volume BGM/SFX: <strong class="font-mono-notion text-[var(--text-primary)]">{Math.round(bgmVolume * 100)}%</strong>
-                </span>
+            {#if includeSceneAudioMix}
+              <div class="flex flex-1 min-w-[160px] items-center gap-2">
                 <input
                   type="range"
                   min="0"
@@ -454,238 +350,136 @@
                   step="0.05"
                   bind:value={bgmVolume}
                   class="notion-range flex-1"
+                  aria-label="Volume BGM"
                 />
-              </label>
-
-              <button
-                type="button"
-                class="notion-btn text-[12px] py-1 min-h-[28px]"
-                disabled={checkingBgm}
-                onclick={handleCheckBgm}
-              >
-                <Icon name={bgmPlaying ? 'pause' : 'play'} size={12} />
-                <span>{checkingBgm ? 'Memuat...' : bgmPlaying ? 'Stop BGM/SFX' : 'Putar Tes BGM/SFX'}</span>
-              </button>
-            </div>
-
-            {#if bgmPreview}
-              <div class="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-2.5">
-                <div class="flex flex-wrap items-center justify-between gap-2 text-[12px]">
-                  <span class="font-medium text-[var(--text-primary)]">
-                    Diagnostik BGM/SFX ({bgmPreview.durationSec.toFixed(1)}s · {bgmPreview.sampleRate} Hz)
-                  </span>
-                  <div class="flex flex-wrap items-center gap-1.5 font-mono-notion">
-                    <span class="notion-pill pill-gray">Peak {bgmPreview.rawPeakDb.toFixed(1)} dB</span>
-                    <span class="notion-pill pill-gray">RMS {bgmPreview.rawRmsDb.toFixed(1)} dB</span>
-                    <span class="notion-pill pill-green">Limiter -1.2 dBTP</span>
-                    {#if bgmPreview.repairedGlitches > 0}
-                      <span class="notion-pill pill-amber">{bgmPreview.repairedGlitches} glitch diperbaiki</span>
-                    {/if}
-                  </div>
-                </div>
+                <span class="font-mono-notion text-[11.5px] text-[var(--text-secondary)] w-8 text-right">
+                  {Math.round(bgmVolume * 100)}%
+                </span>
+                <button
+                  type="button"
+                  class="notion-btn p-1 min-h-[26px] w-7"
+                  disabled={checkingBgm}
+                  onclick={handleCheckBgm}
+                  title={bgmPlaying ? 'Stop BGM' : 'Tes BGM'}
+                  aria-label={bgmPlaying ? 'Stop BGM' : 'Tes BGM'}
+                >
+                  <Icon name={bgmPlaying ? 'pause' : 'play'} size={11} />
+                </button>
               </div>
             {/if}
           {/if}
-
-          <div>
-            <button
-              type="button"
-              onclick={() => (showAudioDiag = !showAudioDiag)}
-              class="inline-flex items-center gap-1 text-[12px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-            >
-              <Icon name={showAudioDiag ? 'chevron-down' : 'chevron-right'} size={12} />
-              <span>Opsi Encoder Audio Lanjutan</span>
-            </button>
-            {#if showAudioDiag}
-              <div class="mt-2 rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-callout)] px-3 py-2 text-[12.5px]">
-                <label class="inline-flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    bind:checked={forceWasmAac}
-                    class="accent-[var(--accent)]"
-                  />
-                  <span>Paksa encoder AAC WASM (nonaktifkan AudioEncoder bawaan browser)</span>
-                </label>
-              </div>
-            {/if}
-          </div>
         </div>
 
-        <!-- Primary 1-Click Render CTA -->
-        <div class="mt-5 flex flex-wrap items-center gap-3">
+        <!-- Render CTA + Optional Advanced Toggle -->
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
           <button
             type="button"
-            class="notion-btn notion-btn-primary w-full sm:w-auto px-5 py-2.5 text-[14px]"
+            class="notion-btn notion-btn-primary flex-1 sm:flex-none px-5 py-2 text-[13.5px]"
             disabled={!stageInspection?.controller}
             onclick={handleStartRender}
           >
-            <Icon name="film" size={15} />
-            <span>Render MP4 Sekarang ({quality} · {fps} fps)</span>
+            <Icon name="film" size={14} />
+            <span>Render MP4 ({quality} · {fps} fps)</span>
           </button>
 
-          {#if !stageInspection?.controller}
-            <span class="text-[12.5px] text-[var(--pill-amber-fg)]">
-              Menunggu scene siap... cek Tab 2 bila scene error.
-            </span>
-          {/if}
+          <button
+            type="button"
+            onclick={() => (showAdvanced = !showAdvanced)}
+            class="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+          >
+            <Icon name={showAdvanced ? 'chevron-down' : 'chevron-right'} size={12} />
+            <span>Opsi</span>
+          </button>
         </div>
+
+        {#if showAdvanced}
+          <div class="rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-callout)] px-2.5 py-2 text-[12px]">
+            <label class="inline-flex items-center gap-2 cursor-pointer">
+              <input type="checkbox" bind:checked={forceWasmAac} class="accent-[var(--accent)]" />
+              <span>Paksa AAC WASM</span>
+            </label>
+          </div>
+        {/if}
       </div>
     {/if}
 
-    <!-- Live Progress Screen -->
+    <!-- Compact Progress -->
     {#if isRendering && progress}
-      <div class="mb-6 rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-5">
-        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-2">
-            <span class="inline-block h-2.5 w-2.5 rounded-full bg-[var(--accent)] animate-pulse"></span>
-            <span class="text-[15px] font-semibold text-[var(--text-primary)]">
-              Merender Video di GPU...
-            </span>
-          </div>
-
-          <div class="flex items-center gap-1.5">
-            {#if progress.wakeLockActive}
-              <span class="notion-pill pill-green">Wake Lock: ON</span>
-            {/if}
-            <span class="notion-pill pill-blue font-mono-notion">
-              {progress.percent}%
-            </span>
-          </div>
-        </div>
-
-        <!-- Crisp Notion-style progress bar -->
-        <div class="h-2.5 w-full overflow-hidden rounded-full bg-[var(--bg-callout)] border border-[var(--border-hairline)]">
-          <div
-            class="h-full rounded-full bg-[var(--accent)] transition-all duration-150"
-            style="width: {progress.percent}%"
-          ></div>
-        </div>
-
-        <div class="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4 text-[12.5px]">
-          <div class="rounded-md bg-[var(--bg-callout)] px-3 py-2">
-            <div class="text-[var(--text-muted)]">Frame</div>
-            <div class="font-mono-notion font-semibold text-[var(--text-primary)]">
-              {progress.currentFrame} / {progress.totalFrames}
-            </div>
-          </div>
-          <div class="rounded-md bg-[var(--bg-callout)] px-3 py-2">
-            <div class="text-[var(--text-muted)]">Estimasi Sisa</div>
-            <div class="font-mono-notion font-semibold text-[var(--text-primary)]">
-              {formatEta(progress.etaSec)}
-            </div>
-          </div>
-          <div class="rounded-md bg-[var(--bg-callout)] px-3 py-2">
-            <div class="text-[var(--text-muted)]">Kecepatan</div>
-            <div class="font-mono-notion font-semibold text-[var(--text-primary)]">
-              {progress.fpsActual > 0 ? `${progress.fpsActual.toFixed(1)} fps` : '...'}
-            </div>
-          </div>
-          <div class="rounded-md bg-[var(--bg-callout)] px-3 py-2">
-            <div class="text-[var(--text-muted)]">Berjalan</div>
-            <div class="font-mono-notion font-semibold text-[var(--text-primary)]">
-              {progress.elapsedSec.toFixed(1)}s
-            </div>
-          </div>
-        </div>
-
-        <div class="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-3">
-          <span class="text-[12.5px] text-[var(--text-secondary)]">
-            {progress.detail}
+      <div class="rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3.5 space-y-2.5">
+        <div class="flex items-center justify-between text-[13px]">
+          <span class="flex items-center gap-2 font-medium">
+            <span class="h-2 w-2 rounded-full bg-[var(--accent)] animate-pulse"></span>
+            <span>Merender...</span>
           </span>
-          <button
-            type="button"
-            class="notion-btn notion-btn-danger"
-            onclick={handleCancelRender}
-          >
-            <Icon name="x" size={14} />
-            <span>Batal Render</span>
+          <span class="font-mono-notion font-semibold text-[var(--accent)]">{progress.percent}%</span>
+        </div>
+
+        <div class="h-2 w-full overflow-hidden rounded-full bg-[var(--bg-callout)]">
+          <div class="h-full rounded-full bg-[var(--accent)] transition-all duration-150" style="width: {progress.percent}%"></div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--text-secondary)]">
+          <span class="font-mono-notion">
+            {progress.currentFrame}/{progress.totalFrames} · {progress.fpsActual > 0 ? `${progress.fpsActual.toFixed(1)} fps` : '...'} · sisa {formatEta(progress.etaSec)}
+          </span>
+          <button type="button" class="notion-btn notion-btn-danger py-0.5 min-h-[26px] text-[12px]" onclick={handleCancelRender}>
+            Batal
           </button>
         </div>
       </div>
     {/if}
 
     {#if renderError}
-      <div class="notion-callout-red mb-5 flex items-start gap-2.5 text-[13.5px] text-[var(--pill-red-fg)]">
-        <Icon name="alert" size={16} class="mt-0.5 shrink-0" />
-        <div>
-          <div class="font-semibold">Render gagal</div>
-          <div class="mt-0.5">{renderError}</div>
-        </div>
+      <div class="notion-callout-red flex items-center gap-2 text-[12.5px] text-[var(--pill-red-fg)]">
+        <Icon name="alert" size={14} class="shrink-0" />
+        <span>{renderError}</span>
       </div>
     {/if}
 
-    <!-- Completion Screen -->
+    <!-- Output Result -->
     {#if renderOutput && !isRendering}
-      <div class="mb-6 rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-4 sm:p-5">
-        <div class="notion-callout-green mb-4 flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-2 text-[14px] font-semibold text-[var(--pill-green-fg)]">
-            <Icon name="check" size={16} />
-            <span>Video MP4 Siap Dipublikasikan!</span>
-          </div>
-          <div class="flex flex-wrap items-center gap-1.5 font-mono-notion text-[12px]">
+      <div class="rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--pill-green-fg)]">
+            <Icon name="check" size={14} />
+            <span>MP4 Siap</span>
+          </span>
+          <div class="flex items-center gap-1 font-mono-notion">
             <span class="notion-pill pill-gray">{renderOutput.width}×{renderOutput.height}</span>
             <span class="notion-pill pill-gray">{formatBytes(renderOutput.sizeBytes)}</span>
-            <span class="notion-pill {renderOutput.hasAudio ? 'pill-green' : 'pill-amber'}">
-              {renderOutput.hasAudio
-                ? `Audio AAC 48kHz${renderOutput.audioEncoderKind === 'wasm' ? ' (WASM)' : renderOutput.audioEncoderKind === 'native' ? ' (Native)' : ''}`
-                : 'Tanpa Audio'}
-            </span>
-            <span class="notion-pill pill-green">Selesai {renderOutput.renderElapsedSec.toFixed(1)}s</span>
+            <span class="notion-pill pill-green">{renderOutput.renderElapsedSec.toFixed(1)}s</span>
           </div>
         </div>
 
-        <!-- Output Video Preview -->
-        <div class="mx-auto mb-4 overflow-hidden rounded-[6px] border border-[var(--border-strong)] bg-black" style="max-width: {effectiveAspect === '9:16' ? '300px' : '100%'};">
+        <div class="mx-auto overflow-hidden rounded-[6px] border border-[var(--border-strong)] bg-black" style="max-width: {effectiveAspect === '9:16' ? '260px' : '100%'};">
           <!-- svelte-ignore a11y_media_has_caption -->
-          <video
-            src={renderOutput.url}
-            controls
-            playsinline
-            class="w-full block max-h-[520px]"
-          ></video>
+          <video src={renderOutput.url} controls playsinline class="w-full block max-h-[440px]"></video>
         </div>
 
-        <!-- Primary Save to Gallery + Download Buttons -->
-        <div class="flex flex-wrap items-center gap-2.5">
-          <button
-            type="button"
-            class="notion-btn notion-btn-primary flex-1 sm:flex-none px-5 py-2.5"
-            onclick={handleSaveToGallery}
-          >
-            <Icon name="share" size={15} />
-            <span>Simpan ke Galeri HP</span>
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" class="notion-btn notion-btn-primary flex-1 sm:flex-none px-4" onclick={handleSaveToGallery}>
+            <Icon name="share" size={14} />
+            <span>Simpan ke Galeri</span>
           </button>
-
-          <button
-            type="button"
-            class="notion-btn flex-1 sm:flex-none px-4 py-2.5"
-            onclick={handleDownloadMp4}
-          >
-            <Icon name="download" size={15} />
-            <span>Download MP4</span>
+          <button type="button" class="notion-btn flex-1 sm:flex-none px-4" onclick={handleDownloadMp4}>
+            <Icon name="download" size={14} />
+            <span>Download</span>
           </button>
         </div>
       </div>
     {/if}
 
-    <!-- Automatic Caption Block if folder contains caption.txt -->
+    <!-- Caption (only if caption.txt exists in ZIP) -->
     {#if loadedScene.captionText}
-      <div class="notion-callout">
-        <div class="mb-2 flex items-center justify-between gap-2">
-          <div class="flex items-center gap-2 text-[13.5px] font-semibold text-[var(--text-primary)]">
-            <Icon name="copy" size={14} class="text-[var(--text-secondary)]" />
-            <span>Caption Siap Upload (<code class="font-mono-notion text-[12px] font-normal">caption.txt</code>)</span>
-          </div>
-          <button
-            type="button"
-            class="notion-btn text-[12.5px]"
-            onclick={handleCopyCaption}
-          >
-            <Icon name={copiedCaption ? 'check' : 'copy'} size={13} />
-            <span>{copiedCaption ? 'Tersalin!' : 'Copy Caption'}</span>
+      <div class="notion-callout space-y-2">
+        <div class="flex items-center justify-between">
+          <span class="text-[12.5px] font-semibold text-[var(--text-primary)]">Caption</span>
+          <button type="button" class="notion-btn py-0.5 min-h-[26px] text-[12px]" onclick={handleCopyCaption}>
+            <Icon name={copiedCaption ? 'check' : 'copy'} size={12} />
+            <span>{copiedCaption ? 'Tersalin' : 'Copy'}</span>
           </button>
         </div>
-        <pre class="whitespace-pre-wrap break-words rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 text-[13px] leading-relaxed text-[var(--text-primary)] font-sans">{loadedScene.captionText}</pre>
+        <pre class="max-h-36 overflow-y-auto whitespace-pre-wrap break-words rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2.5 text-[12.5px] text-[var(--text-primary)] font-sans">{loadedScene.captionText}</pre>
       </div>
     {/if}
   {/if}
